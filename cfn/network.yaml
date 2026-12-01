@@ -1,0 +1,175 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: aws-network-base shared network (VPC, Internet Gateway, public route table) and subnet CIDR allocator
+
+Parameters:
+  VpcCidrBlock:
+    Type: String
+    Default: 10.0.0.0/16
+    Description: IPv4 CIDR of the shared VPC (prefix length /16 to /23)
+    AllowedPattern: '^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])/(1[6-9]|2[0-3])$'
+    ConstraintDescription: must be an IPv4 CIDR with a prefix length from /16 to /23
+
+Resources:
+  # 共有 VPC。サブネットとセキュリティグループは、利用側スタックが CIDR Allocator の割当で作る
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidrBlock
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  GatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  # 利用側スタックのサブネットを関連付ける。全宛先を IGW へ向ける
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: GatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  # 利用側スタックのカスタムリソースから呼ばれ、VPC 内で空いている /24 を 2 つ返す。EC2 は参照だけ
+  SubnetCidrAllocatorRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: describe-vpc-subnets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeVpcs
+                  - ec2:DescribeSubnets
+                Resource: "*"
+
+  SubnetCidrAllocatorFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt SubnetCidrAllocatorRole.Arn
+      Code:
+        ZipFile: |
+          import ipaddress
+          from collections.abc import Iterable
+
+          import boto3
+          import cfnresponse
+
+          SUBNET_PREFIX_LENGTH = 24
+          SUBNET_COUNT = 2
+          CIDR_SEPARATOR = ","
+          REQUEST_UPDATE = "Update"
+          REQUEST_DELETE = "Delete"
+          DATA_KEYS = ("CidrA", "CidrB")
+
+
+          class CidrExhaustedError(Exception):
+              def __init__(self, found: int):
+                  super().__init__(f"need {SUBNET_COUNT}, found {found}")
+                  self.found = found
+
+
+          def select_free_cidrs(vpc_cidr: str, used_cidrs: Iterable[str]) -> list[str]:
+              used = [ipaddress.ip_network(cidr) for cidr in used_cidrs]
+              candidates = ipaddress.ip_network(vpc_cidr).subnets(new_prefix=SUBNET_PREFIX_LENGTH)
+              free = [str(c) for c in candidates if not any(c.overlaps(u) for u in used)]
+              if len(free) < SUBNET_COUNT:
+                  raise CidrExhaustedError(len(free))
+              return free[:SUBNET_COUNT]
+
+
+          def describe_vpc_cidrs(ec2, vpc_id: str) -> tuple[str, list[str]]:
+              vpc_cidr = ec2.describe_vpcs(VpcIds=[vpc_id])["Vpcs"][0]["CidrBlock"]
+              pages = ec2.get_paginator("describe_subnets").paginate(
+                  Filters=[{"Name": "vpc-id", "Values": [vpc_id]}]
+              )
+              used = [subnet["CidrBlock"] for page in pages for subnet in page["Subnets"]]
+              return vpc_cidr, used
+
+
+          def handler(event, context) -> None:
+              vpc_id = event["ResourceProperties"].get("VpcId")
+              print(f"request_type={event['RequestType']} vpc_id={vpc_id}")
+              try:
+                  physical_id, data = _success_response_for(event)
+              except CidrExhaustedError as error:
+                  reason = f"not enough free /{SUBNET_PREFIX_LENGTH} blocks in {vpc_id}: {error}"
+                  _send_failure(event, context, reason)
+                  return
+              except Exception as error:
+                  _send_failure(event, context, f"{type(error).__name__}: {error}")
+                  return
+              print(f"physical_resource_id={physical_id}")
+              cfnresponse.send(event, context, cfnresponse.SUCCESS, data, physical_id)
+
+
+          def _success_response_for(event) -> tuple[str, dict[str, str]]:
+              if event["RequestType"] == REQUEST_DELETE:
+                  return event["PhysicalResourceId"], {}
+              cidrs = _cidrs_for(event)
+              return CIDR_SEPARATOR.join(cidrs), dict(zip(DATA_KEYS, cidrs))
+
+
+          def _cidrs_for(event) -> list[str]:
+              vpc_id = event["ResourceProperties"]["VpcId"]
+              if _is_update_in_same_vpc(event, vpc_id):
+                  return event["PhysicalResourceId"].split(CIDR_SEPARATOR)
+              vpc_cidr, used = describe_vpc_cidrs(boto3.client("ec2"), vpc_id)
+              return select_free_cidrs(vpc_cidr, used)
+
+
+          def _is_update_in_same_vpc(event, vpc_id: str) -> bool:
+              if event["RequestType"] != REQUEST_UPDATE:
+                  return False
+              return event["OldResourceProperties"].get("VpcId") == vpc_id
+
+
+          def _send_failure(event, context, reason: str) -> None:
+              print(f"failed: {reason}")
+              # Create の失敗では PhysicalResourceId がなく、cfnresponse の既定値（ログストリーム名）になる
+              cfnresponse.send(
+                  event, context, cfnresponse.FAILED, {},
+                  event.get("PhysicalResourceId"), reason=reason,
+              )
+
+Outputs:
+  VpcId:
+    Description: ID of the shared VPC
+    Value: !Ref Vpc
+    Export:
+      Name: !Sub "${AWS::StackName}-VpcId"
+  PublicRouteTableId:
+    Description: ID of the route table that sends 0.0.0.0/0 to the Internet Gateway
+    Value: !Ref PublicRouteTable
+    Export:
+      Name: !Sub "${AWS::StackName}-PublicRouteTableId"
+  SubnetCidrAllocatorArn:
+    Description: ARN of the subnet CIDR allocator (ServiceToken of Custom::SubnetCidrAllocation)
+    Value: !GetAtt SubnetCidrAllocatorFunction.Arn
+    Export:
+      Name: !Sub "${AWS::StackName}-SubnetCidrAllocatorArn"
